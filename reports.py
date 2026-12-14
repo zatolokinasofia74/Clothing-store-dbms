@@ -5,25 +5,26 @@ from db import fetch_dataframe
 
 # SQL, який також використовується на дашборді (app.py)
 MONTHLY_REVENUE_SQL = """
-    SELECT TO_CHAR(order_date, 'YYYY-MM') AS month,
-           ROUND(SUM(order_total), 2) AS revenue
-    FROM shop_order
-    WHERE order_status = 'Delivered'
+    SELECT TO_CHAR(so.order_date, 'YYYY-MM') AS month,
+           ROUND(SUM(t.order_total), 2) AS revenue
+    FROM shop_order so
+    JOIN v_order_total t ON t.order_id = so.id
+    WHERE so.order_status = 'Delivered'
     GROUP BY month
     ORDER BY month ASC;
 """
 
 CATEGORY_SALES_SQL = """
-    SELECT c.category_name,
-           SUM(ol.qty) AS total_items_sold,
-           ROUND(SUM(ol.qty * ol.price), 2) AS total_revenue
-    FROM order_line ol
-    JOIN product_item pi ON ol.product_item_id = pi.id
-    JOIN product p ON pi.product_id = p.id
+    SELECT c.name AS category_name,
+           SUM(oi.qty) AS total_items_sold,
+           ROUND(SUM(oi.qty * oi.unit_price), 2) AS total_revenue
+    FROM order_item oi
+    JOIN product_variant pv ON oi.product_variant_id = pv.id
+    JOIN product p ON pv.product_id = p.id
     JOIN product_category c ON p.category_id = c.id
-    JOIN shop_order so ON ol.order_id = so.id
+    JOIN shop_order so ON oi.order_id = so.id
     WHERE so.order_status <> 'Cancelled'
-    GROUP BY c.category_name
+    GROUP BY c.name
     ORDER BY total_revenue DESC;
 """
 
@@ -50,13 +51,13 @@ def get_monthly_revenue():
 
 def get_top_selling_products():
     return _report("""
-        SELECT p.name AS product_name, pi.SKU, SUM(ol.qty) AS total_sold
-        FROM order_line ol
-        JOIN product_item pi ON ol.product_item_id = pi.id
-        JOIN product p ON pi.product_id = p.id
-        JOIN shop_order so ON ol.order_id = so.id
+        SELECT p.name AS product_name, pv.sku, SUM(oi.qty) AS total_sold
+        FROM order_item oi
+        JOIN product_variant pv ON oi.product_variant_id = pv.id
+        JOIN product p ON pv.product_id = p.id
+        JOIN shop_order so ON oi.order_id = so.id
         WHERE so.order_status <> 'Cancelled'
-        GROUP BY p.name, pi.SKU
+        GROUP BY p.name, pv.sku
         ORDER BY total_sold DESC
         LIMIT 5;
     """, (px.bar, dict(
@@ -68,26 +69,27 @@ def get_top_selling_products():
 
 def get_top_spending_clients():
     return _report("""
-        SELECT u.id AS user_id, u.email_address, ROUND(SUM(so.order_total), 2) AS total_spent
-        FROM site_user u
-        JOIN shop_order so ON u.id = so.user_id
+        SELECT cu.id AS customer_id, cu.email, ROUND(SUM(t.order_total), 2) AS total_spent
+        FROM customer cu
+        JOIN shop_order so ON cu.id = so.customer_id
+        JOIN v_order_total t ON t.order_id = so.id
         WHERE so.order_status = 'Delivered'
-        GROUP BY u.id, u.email_address
+        GROUP BY cu.id, cu.email
         ORDER BY total_spent DESC
         LIMIT 5;
     """, (px.bar, dict(
-        x="email_address", y="total_spent", title="Top 5 High-Value Customers",
-        labels={"email_address": "Customer Email", "total_spent": "Total Spent ($)"},
+        x="email", y="total_spent", title="Top 5 High-Value Customers",
+        labels={"email": "Customer Email", "total_spent": "Total Spent ($)"},
         color="total_spent")))
 
 
 def get_low_stock_products(threshold: int = 10):
     return _report("""
-        SELECT p.name AS product_name, pi.SKU, pi.qty_in_stock
-        FROM product_item pi
-        JOIN product p ON pi.product_id = p.id
-        WHERE pi.qty_in_stock < %s
-        ORDER BY pi.qty_in_stock ASC;
+        SELECT p.name AS product_name, pv.sku, pv.stock_quantity
+        FROM product_variant pv
+        JOIN product p ON pv.product_id = p.id
+        WHERE pv.stock_quantity < %s
+        ORDER BY pv.stock_quantity ASC;
     """, params=(threshold,))
 
 
@@ -102,11 +104,11 @@ def get_order_status_distribution():
 
 def get_avg_order_value_by_city():
     return _report("""
-        SELECT a.city, ROUND(AVG(so.order_total), 2) AS avg_order_value
+        SELECT so.delivery_city AS city, ROUND(AVG(t.order_total), 2) AS avg_order_value
         FROM shop_order so
-        JOIN address a ON so.shipping_address_id = a.id
+        JOIN v_order_total t ON t.order_id = so.id
         WHERE so.order_status = 'Delivered'
-        GROUP BY a.city
+        GROUP BY so.delivery_city
         ORDER BY avg_order_value DESC;
     """, (px.bar, dict(
         x="city", y="avg_order_value", title="Average Order Value by City (Delivered Orders)",
@@ -120,35 +122,33 @@ def get_category_sales():
         color="total_items_sold")))
 
 
-def get_product_configurations():
+def get_product_variants():
     return _report("""
-        SELECT p.name AS product_name, pi.SKU, pi.price, v.name AS variation, vo.value AS option_value
-        FROM product_item pi
-        JOIN product p ON pi.product_id = p.id
-        JOIN product_configuration pc ON pi.id = pc.product_item_id
-        JOIN variation_option vo ON pc.variation_option_id = vo.id
-        JOIN variation v ON vo.variation_id = v.id
-        ORDER BY p.name, pi.SKU;
+        SELECT p.name AS product_name, pv.sku, pv.price, pv.color, pv.size
+        FROM product_variant pv
+        JOIN product p ON pv.product_id = p.id
+        ORDER BY p.name, pv.sku;
     """)
 
 
 def get_inactive_users():
     return _report("""
-        SELECT u.id AS user_id, u.email_address, u.phone_number
-        FROM site_user u
-        LEFT JOIN shop_order so ON u.id = so.user_id
+        SELECT cu.id AS customer_id, cu.email, cu.phone_number
+        FROM customer cu
+        LEFT JOIN shop_order so ON cu.id = so.customer_id
         WHERE so.id IS NULL;
     """)
 
 
 def get_order_summary_report():
     return _report("""
-        SELECT so.id AS order_id, u.email_address, so.order_date, so.order_status,
-               COUNT(ol.id) AS items_count, so.order_total
+        SELECT so.id AS order_id, cu.email, so.order_date, so.order_status,
+               COUNT(oi.product_variant_id) AS items_count, t.order_total
         FROM shop_order so
-        LEFT JOIN site_user u ON so.user_id = u.id
-        LEFT JOIN order_line ol ON so.id = ol.order_id
-        GROUP BY so.id, u.email_address, so.order_date, so.order_status, so.order_total
+        LEFT JOIN customer cu ON so.customer_id = cu.id
+        LEFT JOIN order_item oi ON so.id = oi.order_id
+        JOIN v_order_total t ON t.order_id = so.id
+        GROUP BY so.id, cu.email, so.order_date, so.order_status, t.order_total
         ORDER BY so.order_date DESC;
     """)
 
@@ -161,7 +161,7 @@ REPORTS = {
     "5. Order Status Distribution": get_order_status_distribution,
     "6. Average Order Value by City": get_avg_order_value_by_city,
     "7. Sales by Category": get_category_sales,
-    "8. Product Variation Configurations": get_product_configurations,
+    "8. Product Variants (Size & Color)": get_product_variants,
     "9. Inactive Users (No Orders)": get_inactive_users,
     "10. Detailed Order Summaries": get_order_summary_report,
 }

@@ -1,3 +1,4 @@
+import hashlib
 import os
 import re
 import time
@@ -6,6 +7,7 @@ from pathlib import Path
 
 import pandas as pd
 import plotly.express as px
+import psycopg2
 import streamlit as st
 
 from db import execute_query, fetch_dataframe, fetch_one
@@ -20,6 +22,7 @@ except ImportError:
     REDIS_AVAILABLE = False
 
 LOW_STOCK_THRESHOLD = 10
+TARGET_GROUPS = ["Women", "Men", "Kids", "Unisex"]
 
 # --- Streamlit Page Setup & Custom Light Theme Styling ---
 
@@ -97,10 +100,15 @@ def render_dashboard():
     st.title("Online Clothing Store Admin Dashboard")
     st.caption("Live overview of sales, inventory alerts, and customer acquisition.")
 
-    revenue = scalar("SELECT ROUND(SUM(order_total), 2) FROM shop_order WHERE order_status = 'Delivered';", 0.0)
+    revenue = scalar("""
+        SELECT ROUND(SUM(t.order_total), 2)
+        FROM shop_order so
+        JOIN v_order_total t ON t.order_id = so.id
+        WHERE so.order_status = 'Delivered';
+    """, 0.0)
     orders = scalar("SELECT COUNT(*) FROM shop_order;")
-    users = scalar("SELECT COUNT(*) FROM site_user;")
-    low_stock = scalar(f"SELECT COUNT(*) FROM product_item WHERE qty_in_stock < {LOW_STOCK_THRESHOLD};")
+    users = scalar("SELECT COUNT(*) FROM customer WHERE is_active = TRUE;")
+    low_stock = scalar(f"SELECT COUNT(*) FROM product_variant WHERE stock_quantity < {LOW_STOCK_THRESHOLD};")
 
     col1, col2, col3, col4 = st.columns(4)
     col1.metric("Gross Revenue", f"${revenue:,.2f}")
@@ -133,23 +141,24 @@ def render_dashboard():
             st.info("Insufficient data to generate category distributions.")
         else:
             fig = px.pie(df, values="total_revenue", names="category_name", hole=0.4,
-                         color_discrete_sequence=["#3B82F6", "#10B981", "#F59E0B", "#EC4899", "#8B5CF6"])
+                         color_discrete_sequence=["#3B82F6", "#10B981", "#F59E0B", "#EC4899",
+                                                  "#8B5CF6", "#EF4444", "#14B8A6", "#64748B"])
             st.plotly_chart(style_fig(fig), use_container_width=True)
 
     st.divider()
 
     st.subheader("Warehouse Inventory Alerts")
     df_stock = fetch_dataframe("""
-        SELECT pi.SKU, p.name AS product_name, pi.qty_in_stock
-        FROM product_item pi
-        JOIN product p ON pi.product_id = p.id
-        ORDER BY pi.qty_in_stock ASC
+        SELECT pv.sku, p.name AS product_name, pv.stock_quantity
+        FROM product_variant pv
+        JOIN product p ON pv.product_id = p.id
+        ORDER BY pv.stock_quantity ASC
         LIMIT 15;
     """)
     if not df_stock.empty:
-        fig = px.bar(df_stock, x="sku", y="qty_in_stock", color="qty_in_stock",
+        fig = px.bar(df_stock, x="sku", y="stock_quantity", color="stock_quantity",
                      hover_data=["product_name"],
-                     labels={"sku": "Item SKU", "qty_in_stock": "Units Available"},
+                     labels={"sku": "Item SKU", "stock_quantity": "Units Available"},
                      color_continuous_scale=["#3B82F6", "#1E3A8A"])
         st.plotly_chart(style_fig(fig), use_container_width=True)
 
@@ -168,7 +177,8 @@ def render_operations():
     with tab_products:
         st.header("Master Product Catalog")
         products_df = fetch_dataframe("""
-            SELECT p.id AS product_id, p.name, p.description, c.category_name, p.category_id
+            SELECT p.id AS product_id, p.name, p.brand, p.target_group, p.description,
+                   c.name AS category_name, p.category_id, p.is_active
             FROM product p
             LEFT JOIN product_category c ON p.category_id = c.id
             ORDER BY p.id DESC;
@@ -181,7 +191,7 @@ def render_operations():
         
         # Cached department list for selectboxes
         categories_df = fetch_dataframe_cached(
-            "SELECT id, category_name FROM product_category ORDER BY category_name;",
+            "SELECT id, name AS category_name FROM product_category ORDER BY name;",
             cache_key="cat:list",
             ttl_seconds=600
         )
@@ -191,18 +201,23 @@ def render_operations():
         if action == "Add New Product":
             with st.form("create_product_form", clear_on_submit=True):
                 name = st.text_input("Product Title*")
+                brand = st.text_input("Brand*")
                 desc = st.text_area("Marketing Description", placeholder="Write a description...")
                 category = st.selectbox("Department*", options=list(cat_options))
+                target_group = st.selectbox("Target Group*", options=TARGET_GROUPS)
 
                 if st.form_submit_button("Publish Product"):
                     if not name.strip():
                         st.error("Input Error: Product title cannot be blank.")
+                    elif not brand.strip():
+                        st.error("Input Error: Brand cannot be blank.")
                     elif not cat_options:
                         st.error("Input Error: A department must be created first.")
                     else:
                         run_and_refresh(
-                            "INSERT INTO product (category_id, name, description) VALUES (%s, %s, %s);",
-                            (cat_options[category], name.strip(), desc.strip()),
+                            "INSERT INTO product (category_id, brand, name, description, target_group) "
+                            "VALUES (%s, %s, %s, %s, %s);",
+                            (cat_options[category], brand.strip(), name.strip(), desc.strip(), target_group),
                             f"Successfully published '{name}'.",
                             invalidate_keys=["dash:category_sales"]
                         )
@@ -214,43 +229,51 @@ def render_operations():
 
             with st.form("update_product_form"):
                 name = st.text_input("Product Title", value=row["name"])
+                brand = st.text_input("Brand", value=row["brand"])
                 desc = st.text_area("Description", value="" if pd.isna(row["description"]) else row["description"],
                                     placeholder="Write a description...")
                 cat_keys = list(cat_options)
                 idx = cat_keys.index(row["category_name"]) if row["category_name"] in cat_keys else 0
                 category = st.selectbox("Department", options=cat_keys, index=idx)
+                target_group = st.selectbox("Target Group", options=TARGET_GROUPS,
+                                            index=TARGET_GROUPS.index(row["target_group"]))
 
                 if st.form_submit_button("Save Changes"):
                     if not name.strip():
                         st.error("Input Error: Product title cannot be blank.")
+                    elif not brand.strip():
+                        st.error("Input Error: Brand cannot be blank.")
                     else:
                         run_and_refresh(
-                            "UPDATE product SET name = %s, description = %s, category_id = %s WHERE id = %s;",
-                            (name.strip(), desc.strip(), cat_options[category], prod_id),
+                            "UPDATE product SET name = %s, brand = %s, description = %s, "
+                            "category_id = %s, target_group = %s WHERE id = %s;",
+                            (name.strip(), brand.strip(), desc.strip(), cat_options[category], target_group, prod_id),
                             "Product details updated.",
                             invalidate_keys=["dash:category_sales"]
                         )
 
         elif action == "Archive Product" and not products_df.empty:
-            prod_id = st.selectbox("Select Product for Removal", options=products_df["product_id"].tolist(),
+            prod_id = st.selectbox("Select Product to Archive", options=products_df["product_id"].tolist(),
                                    format_func=product_label)
-            st.warning("Notice: Removing a master product will also remove all associated SKU inventory items.")
-            if st.button("Confirm Removal"):
+            st.warning("Notice: Archiving hides the product from the shop. It is not deleted, "
+                       "because past orders still refer to it.")
+            if st.button("Confirm Archive"):
                 run_and_refresh(
-                    "DELETE FROM product WHERE id = %s;", 
+                    "UPDATE product SET is_active = FALSE WHERE id = %s;", 
                     (prod_id,),
-                    "Product successfully removed from catalog.",
+                    "Product archived.",
                     invalidate_keys=["dash:category_sales"]
                 )
 
-    # --- Product Items (SKU) Tab ---
+    # --- Product Variants (SKU) Tab ---
     with tab_items:
         st.header("Warehouse Inventory (SKUs)")
         st.dataframe(fetch_dataframe("""
-            SELECT pi.id AS item_id, p.name AS product_name, pi.SKU, pi.price, pi.qty_in_stock
-            FROM product_item pi
-            JOIN product p ON pi.product_id = p.id
-            ORDER BY pi.id DESC;
+            SELECT pv.id AS variant_id, p.name AS product_name, pv.sku, pv.color, pv.size,
+                   pv.price, pv.stock_quantity, pv.is_active
+            FROM product_variant pv
+            JOIN product p ON pv.product_id = p.id
+            ORDER BY pv.id DESC;
         """), use_container_width=True)
 
         st.divider()
@@ -261,80 +284,53 @@ def render_operations():
         with st.form("create_item_form", clear_on_submit=True):
             product = st.selectbox("Master Product*", options=list(prod_map))
             sku = st.text_input("SKU Code* (e.g., TSH-BLK-M)")
+            color = st.text_input("Color* (e.g., Black)")
+            size = st.text_input("Size* (e.g., M)")
             price = st.number_input("Retail Price ($)*", min_value=0.0, step=0.01, format="%.2f")
             qty = st.number_input("Units Received*", min_value=0, step=1)
 
             if st.form_submit_button("Log Inventory"):
-                sku = sku.strip().upper()
+                sku, color, size = sku.strip().upper(), color.strip(), size.strip()
                 if not is_valid_sku(sku):
                     st.error("Format Error: SKUs must be 3-20 uppercase letters, numbers, or hyphens.")
+                elif not color or not size:
+                    st.error("Input Error: Color and size cannot be blank.")
                 elif price <= 0:
                     st.error("Format Error: Price must be greater than zero.")
                 elif not prod_map:
                     st.error("Configuration Error: No master products exist.")
-                elif fetch_one("SELECT id FROM product_item WHERE SKU = %s;", (sku,)):
+                elif fetch_one("SELECT id FROM product_variant WHERE sku = %s;", (sku,)):
                     st.error(f"Duplicate Error: SKU '{sku}' is already logged.")
+                elif fetch_one("SELECT id FROM product_variant WHERE product_id = %s "
+                               "AND lower(color) = lower(%s) AND lower(size) = lower(%s);",
+                               (prod_map[product], color, size)):
+                    st.error("Duplicate Error: This product already has a variant with that color and size.")
                 else:
                     run_and_refresh(
-                        "INSERT INTO product_item (product_id, SKU, price, qty_in_stock) VALUES (%s, %s, %s, %s);",
-                        (prod_map[product], sku, price, qty),
+                        "INSERT INTO product_variant (product_id, color, size, sku, price, stock_quantity) "
+                        "VALUES (%s, %s, %s, %s, %s, %s);",
+                        (prod_map[product], color, size, sku, price, qty),
                         f"Inventory logged for '{sku}'.")
-
-        # --- NEW: Конфігурація варіацій (Розміри, кольори) ---
-        st.divider()
-        st.subheader("Assign Size & Color to SKU")
-        
-        skus_df = fetch_dataframe("SELECT pi.id, pi.SKU, p.name FROM product_item pi JOIN product p ON pi.product_id = p.id;")
-        options_df = fetch_dataframe("""
-            SELECT vo.id AS option_id, v.id AS variation_id, v.name AS var_name, vo.value 
-            FROM variation_option vo 
-            JOIN variation v ON vo.variation_id = v.id;
-        """)
-
-        if not skus_df.empty and not options_df.empty:
-            sku_map = {f"{row['name']} [{row['sku']}]": row['id'] for _, row in skus_df.iterrows()}
-            opt_map = {f"{row['var_name']}: {row['value']}": (row['option_id'], row['variation_id']) for _, row in options_df.iterrows()}
-
-            with st.form("assign_variation_form", clear_on_submit=True):
-                selected_sku = st.selectbox("Target SKU*", options=list(sku_map))
-                selected_opt = st.selectbox("Attribute Option*", options=list(opt_map))
-
-                if st.form_submit_button("Link Attribute"):
-                    item_id = sku_map[selected_sku]
-                    opt_id, var_id = opt_map[selected_opt]
-                    
-                    run_and_refresh(
-                        """INSERT INTO product_configuration (product_item_id, variation_option_id, variation_id)
-                           VALUES (%s, %s, %s) ON CONFLICT DO NOTHING;""",
-                        (item_id, opt_id, var_id),
-                        "Attribute linked to SKU successfully."
-                    )
 
     # --- Categories Tab ---
     with tab_categories:
         st.header("Store Departments")
-        categories_full_df = fetch_dataframe("""
-            SELECT c1.id, c1.category_name, c2.category_name AS parent_category
-            FROM product_category c1
-            LEFT JOIN product_category c2 ON c1.parent_category_id = c2.id
-            ORDER BY c1.id ASC;
-        """)
+        categories_full_df = fetch_dataframe("SELECT id, name AS category_name FROM product_category ORDER BY id ASC;")
         st.dataframe(categories_full_df, use_container_width=True)
 
         st.divider()
         with st.form("create_category_form", clear_on_submit=True):
             name = st.text_input("Department Name*")
-            parent_options = {"[None - Top Level]": None,
-                              **dict(zip(categories_full_df["category_name"], categories_full_df["id"]))}
-            parent = st.selectbox("Parent Department", options=list(parent_options))
 
             if st.form_submit_button("Add Department"):
                 if not name.strip():
                     st.error("Input Error: Department name cannot be blank.")
+                elif fetch_one("SELECT id FROM product_category WHERE name = %s;", (name.strip(),)):
+                    st.error("Duplicate Error: This department already exists.")
                 else:
                     run_and_refresh(
-                        "INSERT INTO product_category (parent_category_id, category_name) VALUES (%s, %s);",
-                        (parent_options[parent], name.strip()),
+                        "INSERT INTO product_category (name) VALUES (%s);",
+                        (name.strip(),),
                         "Department added successfully.",
                         invalidate_keys=["cat:list", "dash:category_sales"]
                     )
@@ -342,39 +338,51 @@ def render_operations():
     # --- Users Tab ---
     with tab_users:
         st.header("Customer Directory")
-        st.dataframe(fetch_dataframe("SELECT id, email_address, phone_number FROM site_user ORDER BY id DESC;"),
-                     use_container_width=True)
+        st.dataframe(fetch_dataframe("""
+            SELECT id, email, first_name, last_name, phone_number, is_active
+            FROM customer ORDER BY id DESC;
+        """), use_container_width=True)
 
         st.divider()
         st.subheader("Manual Account Creation")
         with st.form("create_user_form", clear_on_submit=True):
             email = st.text_input("Client Email Address*")
+            first_name = st.text_input("First Name*")
+            last_name = st.text_input("Last Name*")
             phone = st.text_input("Contact Number* (e.g., +1234567890)")
             password = st.text_input("Temporary Password*", type="password")
 
             if st.form_submit_button("Create Account"):
                 email, phone = email.strip(), phone.strip()
+                first_name, last_name = first_name.strip(), last_name.strip()
                 if not is_valid_email(email):
                     st.error("Format Error: Ensure the email address is valid.")
+                elif not first_name or not last_name:
+                    st.error("Input Error: First and last name cannot be blank.")
                 elif not is_valid_phone(phone):
                     st.error("Format Error: Ensure the phone number contains 10-15 digits.")
                 elif len(password) < 6:
                     st.error("Security Error: Passwords require a minimum of 6 characters.")
-                elif fetch_one("SELECT id FROM site_user WHERE email_address = %s;", (email,)):
+                elif fetch_one("SELECT id FROM customer WHERE lower(email) = lower(%s);", (email,)):
                     st.error("Conflict Error: An account with this email already exists.")
                 else:
+                    # the table stores a salted hash, never the password itself
+                    salt = os.urandom(16)
+                    password_hash = salt.hex() + "$" + hashlib.pbkdf2_hmac("sha256", password.encode(), salt, 100_000).hex()
                     run_and_refresh(
-                        "INSERT INTO site_user (email_address, phone_number, password) VALUES (%s, %s, %s);",
-                        (email, phone, password),
+                        "INSERT INTO customer (email, phone_number, password_hash, first_name, last_name) "
+                        "VALUES (%s, %s, %s, %s, %s);",
+                        (email, phone, password_hash, first_name, last_name),
                         "Client account activated.")
 
     # --- Orders Log Tab ---
     with tab_orders:
         st.header("Fulfillment & Orders Log")
         st.dataframe(fetch_dataframe("""
-            SELECT so.id AS order_id, u.email_address AS customer, so.order_date, so.order_total, so.order_status
+            SELECT so.id AS order_id, cu.email AS customer, so.order_date, t.order_total, so.order_status
             FROM shop_order so
-            LEFT JOIN site_user u ON so.user_id = u.id
+            LEFT JOIN customer cu ON so.customer_id = cu.id
+            JOIN v_order_total t ON t.order_id = so.id
             ORDER BY so.id DESC;
         """), use_container_width=True)
 
@@ -382,39 +390,55 @@ def render_operations():
         st.divider()
         st.subheader("Create New Customer Order")
 
-        users_df = fetch_dataframe("SELECT id, email_address FROM site_user ORDER BY email_address;")
-        items_df = fetch_dataframe("""
-            SELECT pi.id, pi.SKU, p.name, pi.price, pi.qty_in_stock 
-            FROM product_item pi 
-            JOIN product p ON pi.product_id = p.id 
-            WHERE pi.qty_in_stock > 0 AND pi.is_active = TRUE;
+        # The address book entry decides both the customer and the shipping address
+        addresses_df = fetch_dataframe("""
+            SELECT a.id, a.customer_id, cu.email, a.recipient_name, a.recipient_phone,
+                   a.city, a.street_address, a.apartment, a.postal_code
+            FROM customer_address a
+            JOIN customer cu ON a.customer_id = cu.id
+            WHERE cu.is_active = TRUE
+            ORDER BY cu.email, a.id;
         """)
-        addresses_df = fetch_dataframe("SELECT id, city || ', ' || street_number AS addr FROM address;")
+        items_df = fetch_dataframe("""
+            SELECT pv.id, pv.sku, p.name, pv.price, pv.stock_quantity
+            FROM product_variant pv
+            JOIN product p ON pv.product_id = p.id
+            WHERE pv.stock_quantity > 0 AND pv.is_active = TRUE AND p.is_active = TRUE;
+        """)
+        methods_df = fetch_dataframe("SELECT id, name, price FROM delivery_method WHERE is_active = TRUE ORDER BY id;")
 
-        if not users_df.empty and not items_df.empty:
-            user_map = dict(zip(users_df["email_address"], users_df["id"]))
-            item_options = {f"{row['name']} ({row['sku']}) - ${row['price']} [Stock: {row['qty_in_stock']}]": row for _, row in items_df.iterrows()}
-            addr_map = dict(zip(addresses_df["addr"], addresses_df["id"])) if not addresses_df.empty else {"[No Address]": None}
+        if not addresses_df.empty and not items_df.empty and not methods_df.empty:
+            addr_options = {f"{row['email']} - {row['city']}, {row['street_address']}": row for _, row in addresses_df.iterrows()}
+            item_options = {f"{row['name']} ({row['sku']}) - ${row['price']} [Stock: {row['stock_quantity']}]": row for _, row in items_df.iterrows()}
+            method_options = {f"{row['name']} (${row['price']:.2f})": row for _, row in methods_df.iterrows()}
 
             with st.form("create_order_form", clear_on_submit=True):
-                selected_user = st.selectbox("Customer*", options=list(user_map))
+                selected_addr = st.selectbox("Customer & Shipping Address*", options=list(addr_options))
                 selected_item_label = st.selectbox("Select Clothing Item (SKU)*", options=list(item_options))
-                selected_addr = st.selectbox("Shipping Address", options=list(addr_map))
+                selected_method = st.selectbox("Delivery Method*", options=list(method_options))
                 qty = st.number_input("Quantity*", min_value=1, max_value=100, step=1, value=1)
 
+                addr = addr_options[selected_addr]
                 item_data = item_options[selected_item_label]
+                method = method_options[selected_method]
 
                 if st.form_submit_button("Place Order"):
-                    if qty > item_data["qty_in_stock"]:
-                        st.error(f"Stock Error: Only {item_data['qty_in_stock']} units available.")
+                    if qty > item_data["stock_quantity"]:
+                        st.error(f"Stock Error: Only {item_data['stock_quantity']} units available.")
                     else:
-                        total_price = float(item_data["price"]) * qty
+                        delivery_price = float(method["price"])
+                        total_price = float(item_data["price"]) * qty + delivery_price
+                        apartment = None if pd.isna(addr["apartment"]) else addr["apartment"]
                         
-                        # 1. Створення головного замовлення (RETURNING id)
+                        # 1. Створення головного замовлення (RETURNING id); адреса копіюється в замовлення
                         order_row = fetch_one(
-                            """INSERT INTO shop_order (user_id, shipping_address_id, order_total, order_status) 
-                               VALUES (%s, %s, %s, 'Pending') RETURNING id;""",
-                            (user_map[selected_user], addr_map[selected_addr], total_price)
+                            """INSERT INTO shop_order
+                                   (customer_id, delivery_method_id, delivery_price, recipient_name, recipient_phone,
+                                    delivery_city, delivery_street, delivery_apartment, delivery_postal_code)
+                               VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id;""",
+                            (addr["customer_id"], method["id"], delivery_price, addr["recipient_name"],
+                             addr["recipient_phone"], addr["city"], addr["street_address"], apartment,
+                             addr["postal_code"])
                         )
                         
                         if order_row:
@@ -422,14 +446,14 @@ def render_operations():
                             
                             # 2. Додавання позиції замовлення
                             execute_query(
-                                """INSERT INTO order_line (order_id, product_item_id, product_name, SKU, qty, price) 
-                                   VALUES (%s, %s, %s, %s, %s, %s);""",
-                                (order_id, item_data["id"], item_data["name"], item_data["sku"], qty, item_data["price"])
+                                """INSERT INTO order_item (order_id, product_variant_id, product_name, qty, unit_price) 
+                                   VALUES (%s, %s, %s, %s, %s);""",
+                                (order_id, item_data["id"], item_data["name"], qty, item_data["price"])
                             )
                             
                             # 3. Списання залишків зі складу
                             run_and_refresh(
-                                "UPDATE product_item SET qty_in_stock = qty_in_stock - %s WHERE id = %s;",
+                                "UPDATE product_variant SET stock_quantity = stock_quantity - %s WHERE id = %s;",
                                 (qty, item_data["id"]),
                                 f"Order #{order_id} successfully created for ${total_price:.2f}!",
                                 invalidate_keys=["dash:monthly_revenue", "dash:category_sales"]
@@ -441,13 +465,18 @@ def render_operations():
         st.divider()
         st.subheader("Update Order Status")
 
-        orders_df = fetch_dataframe("SELECT id, order_status, order_total FROM shop_order ORDER BY id DESC LIMIT 30;")
+        orders_df = fetch_dataframe("""
+            SELECT so.id, so.order_status, t.order_total
+            FROM shop_order so
+            JOIN v_order_total t ON t.order_id = so.id
+            ORDER BY so.id DESC LIMIT 30;
+        """)
         if not orders_df.empty:
             order_labels = {f"Order #{row['id']} - ${row['order_total']} ({row['order_status']})": row['id'] for _, row in orders_df.iterrows()}
             
             with st.form("update_order_status_form"):
                 selected_order_label = st.selectbox("Select Order", options=list(order_labels))
-                new_status = st.selectbox("New Status", ["Pending", "Processing", "Shipped", "Delivered", "Cancelled"])
+                new_status = st.selectbox("New Status", ["Pending", "Processing", "Shipped", "Delivered", "Cancelled", "Returned"])
                 
                 if st.form_submit_button("Update Status"):
                     order_id = order_labels[selected_order_label]
@@ -508,21 +537,25 @@ def render_diagnostics():
                 show_check(is_valid_sku(test_sku), "Parser Success: SKU pattern is valid.",
                            "Parser Error: SKU strings require 3-20 alphanumeric uppercase characters.")
 
-    # --- Database Integrity (CASCADE) ---
+    # --- Database Integrity (CASCADE / RESTRICT) ---
     with tab_fk:
         st.header("Relational Database Integrity Constraints")
-        st.write("Verify automatic cascading cleanup of orphaned records in the PostgreSQL engine.")
+        st.write("Verify the ON DELETE rules (CASCADE / RESTRICT) enforced by the PostgreSQL engine.")
 
         st.code("""
--- Diagnostic Query: Simulating a master record deletion to verify CASCADE triggers.
+-- Diagnostic Query: Simulating a master record deletion to verify the ON DELETE rules.
 DELETE FROM product WHERE id = %s;
--- Expected behavior: All associated child rows in 'product_item' are automatically dropped.
+-- Never-sold product: its rows in 'product_variant' are automatically dropped (CASCADE).
+-- Product with sales history: the deletion is refused ('order_item' -> 'product_variant' is RESTRICT).
         """, language="sql")
 
         products_list = fetch_dataframe("""
-            SELECT p.id, p.name, COUNT(pi.id) AS linked_skus
+            SELECT p.id, p.name,
+                   COUNT(DISTINCT pv.id) AS linked_variants,
+                   COUNT(DISTINCT oi.product_variant_id) AS sold_variants
             FROM product p
-            LEFT JOIN product_item pi ON p.id = pi.product_id
+            LEFT JOIN product_variant pv ON p.id = pv.product_id
+            LEFT JOIN order_item oi ON pv.id = oi.product_variant_id
             GROUP BY p.id, p.name
             ORDER BY p.id DESC;
         """)
@@ -532,14 +565,18 @@ DELETE FROM product WHERE id = %s;
             target = st.selectbox("Target Entity for Deletion Test", options=products_list["id"].tolist(),
                                   format_func=name_lookup(products_list, "id", "name", "ID {id}: {name}"))
 
-            if st.button("Run Cascading Deletion Diagnostic"):
-                count_sql = "SELECT COUNT(*) AS count FROM product_item WHERE product_id = %s;"
+            if st.button("Run Deletion Diagnostic"):
+                count_sql = "SELECT COUNT(*) AS count FROM product_variant WHERE product_id = %s;"
                 before = fetch_one(count_sql, (target,))["count"]
-                execute_query("DELETE FROM product WHERE id = %s;", (target,))
-                after = fetch_one(count_sql, (target,))["count"]
-
-                st.success("Diagnostic Passed: Relational triggers executed successfully.")
-                st.info(f"Orphaned SKUs automatically purged: {before - after} (Linked SKUs remaining: {after})")
+                try:
+                    execute_query("DELETE FROM product WHERE id = %s;", (target,))
+                except psycopg2.IntegrityError:
+                    st.success("Diagnostic Passed: Deletion refused (RESTRICT) - the product has sales history.")
+                    st.info(f"Linked variants kept intact: {before}")
+                else:
+                    after = fetch_one(count_sql, (target,))["count"]
+                    st.success("Diagnostic Passed: Cascading deletion executed successfully.")
+                    st.info(f"Orphaned variants automatically purged: {before - after} (Linked variants remaining: {after})")
 
     # --- Cache Latency Benchmarking ---
     with tab_redis:
@@ -558,7 +595,7 @@ DELETE FROM product WHERE id = %s;
                 st.warning("Server Status: Redis Node Unreachable. Running benchmark simulation.")
 
         if st.button("Initialize Network Benchmark (100 Iterations)"):
-            query_sql = ("SELECT p.id, p.name, c.category_name FROM product p "
+            query_sql = ("SELECT p.id, p.name, c.name AS category_name FROM product p "
                          "LEFT JOIN product_category c ON p.category_id = c.id;")
 
             time_pg_ms = avg_ms(lambda: fetch_dataframe(query_sql))
